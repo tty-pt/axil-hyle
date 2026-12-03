@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="logo.png" alt="axil-hyle logo" width="220" />
+  <img src="assets/logo.png" alt="axil-hyle logo" width="220" />
 </p>
 
 # axil-hyle
@@ -62,16 +62,23 @@ curl -s "http://localhost:8080/api/schema/song"
 - **HTTP Routing**: Hooks into `axil` request dispatch via `axil_register_handler()` mounted during `xy_install()`.
 - **Query & Schema Engine**: Delegates queries to `libhyle`, leveraging [liblemma](https://github.com/tty-pt/liblemma) for accent-preserving full-text search (`pão ≠ pao`).
 - **Persistence Layer**: Backed by `libhyle-source` storage drivers (`store_fs` filesystem stores or in-memory volatile tables).
-- **Authentication & CSRF**: Integrates seamlessly with [axil-auth](https://github.com/tty-pt/axil-auth) for session cookie verification (`QSESSION`) and CSRF token protection on mutative endpoints.
+- **Authentication, CSRF & Per-Item Read Filtering**: Integrates seamlessly with [axil-auth](https://github.com/tty-pt/axil-auth) for session cookie verification (`QSESSION`) and CSRF token protection on mutative endpoints. Applications can register a fail-closed per-item read filter via `axil_hyle_set_item_read_filter(axil_hyle_item_read_filter_fn fn, void *user_data)` (`<ttypt/axil-hyle.h>`) to enforce visibility on `GET /api/dataset/:id` (filtering results) and `GET /api/dataset/:id/:item_id` (returning `401` anonymously or `403` when authenticated without access).
 
 ---
 
 ## 4. Installation & Build
 
 ### Prebuilt Packages
-Prebuilt packages are distributed on tty.pt for Linux (APT / Alpine / Arch / Fedora-RHEL), macOS (Homebrew), Windows (winget / MSYS2), and OpenBSD. Follow the [installation instructions](https://github.com/tty-pt/ci/blob/main/docs/install.md) and use **axil-hyle** as the package name.
+Prebuilt packages are distributed on tty.pt for Linux (APT / Alpine / Arch / Fedora-RHEL), macOS (Homebrew), Windows (winget / MSYS2), OpenBSD, and mobile static sysroots for Android (`https://tty.pt/android/` — `arm64-v8a`, `armeabi-v7a`, `x86_64`) and iOS (`https://tty.pt/ios/` — `libaxil-hyle.xcframework`). Follow the [installation instructions](https://github.com/tty-pt/ci/blob/main/docs/install.md) and use **axil-hyle** as the package name.
+
+### NPM Package (`@tty-pt/axil-hyle`)
+```sh
+npm config set @tty-pt:registry https://tty.pt/npm/
+npm install @tty-pt/axil-hyle
+```
 
 ### Build from Source
+Builds use shared `libstele` rules (`include ttypt/include.mk`, JSON parsing via `stl_json`):
 ```sh
 make                  # builds lib/libaxil-hyle.so
 make test             # run verification tests

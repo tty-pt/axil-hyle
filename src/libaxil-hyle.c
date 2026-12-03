@@ -7,13 +7,39 @@
 #include <sys/stat.h>
 
 #include <ttypt/axil.h>
-#include <ttypt/auth.h>
+/* Host-side library linked with -lxylem (not loaded via xy_load()): MUST use
+ * <ttypt/xy.h> so XY_DECL dispatches through host xy_call(), never
+ * <ttypt/xy-mod.h> (transitively pulled by <ttypt/auth.h>) which binds
+ * __XY_DISPATCH to an uninitialized static struct xy_ctx xy. */
+#include <ttypt/xy.h>
 #include <ttypt/corm.h>
-#include <json-c/json.h>
+#include <ttypt/stl_json.h>
 #include <hyle/hyle.h>
 #include <hyle/registry.h>
 #include <hyle-source/hyle_source.h>
 #include <ttypt/axil-hyle.h>
+
+#ifdef _WIN32
+#ifndef strtok_r
+#define strtok_r strtok_s
+#endif
+static char *axil_hyle_strndup(const char *s, size_t n)
+{
+	size_t len = 0;
+	while (len < n && s[len])
+		len++;
+	char *out = malloc(len + 1);
+	if (!out)
+		return NULL;
+	memcpy(out, s, len);
+	out[len] = '\0';
+	return out;
+}
+#define strndup axil_hyle_strndup
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+#endif
 
 #define SOURCE_API_DEFAULT_PAGE 1
 #define SOURCE_API_DEFAULT_PER_PAGE 25
@@ -21,6 +47,7 @@
 #define SOURCE_API_MAX_PAGE (UINT32_MAX / SOURCE_API_MAX_PER_PAGE)
 
 /* XY / Auth / Ownership declarations */
+XY_DECL(const char *, get_request_user, int, fd);
 XY_DECL(int, csrf_validate, int, fd, const char *, submitted);
 XY_DECL(int, item_owner_record, const char *, item_path, const char *, username);
 XY_DECL(int, item_owner_check, const char *, item_path, const char *, username);
@@ -355,68 +382,52 @@ static int source_write_init(
 	return SOURCE_INIT_OK;
 }
 
-static json_object *source_build_fields_json(const hyle_source_def_t *def)
+static stl_json_t *source_build_fields_json(const hyle_source_def_t *def)
 {
 	const hyle_source_field_t *f;
 	const char *str;
 
-	json_object *ja = json_object_new_array();
+	stl_json_t *ja = stl_json_new_arr();
 	if (!ja)
 		return NULL;
 	for (size_t i = 0; i < def->field_count; i++) {
 		f = &def->fields[i];
-		json_object *jo = json_object_new_object();
+		stl_json_t *jo = stl_json_new_obj();
 		if (!jo) {
-			json_object_put(ja);
+			stl_json_free(ja);
 			return NULL;
 		}
-		json_object_object_add(
-		        jo, "name", json_object_new_string(f->name));
+		stl_json_obj_set_str(jo, "name", f->name);
 		str = field_type_name(f->type);
-		json_object_object_add(
-		        jo, "type",
-		        json_object_new_string(str ? str : "unknown"));
-		json_object_object_add(
-		        jo, "writable", json_object_new_boolean(f->writable));
-		json_object_object_add(
-		        jo, "required", json_object_new_boolean(f->required));
+		stl_json_obj_set_str(jo, "type", str ? str : "unknown");
+		stl_json_obj_set_bool(jo, "writable", f->writable != 0);
+		stl_json_obj_set_bool(jo, "required", f->required != 0);
 		if (f->min)
-			json_object_object_add(
-			        jo, "min", json_object_new_int64(f->min));
+			stl_json_obj_set_int(jo, "min", f->min);
 		if (f->max)
-			json_object_object_add(
-			        jo, "max", json_object_new_int64(f->max));
+			stl_json_obj_set_int(jo, "max", f->max);
 		if (f->min_length)
-			json_object_object_add(
-			        jo, "minLength",
-			        json_object_new_int64(f->min_length));
+			stl_json_obj_set_int(jo, "minLength", f->min_length);
 		if (f->max_length)
-			json_object_object_add(
-			        jo, "maxLength",
-			        json_object_new_int64(f->max_length));
+			stl_json_obj_set_int(jo, "maxLength", f->max_length);
 		if (f->pattern)
-			json_object_object_add(
-			        jo, "pattern",
-			        json_object_new_string(f->pattern));
+			stl_json_obj_set_str(jo, "pattern", f->pattern);
 		if (f->target_source)
-			json_object_object_add(
-			        jo, "targetSource",
-			        json_object_new_string(f->target_source));
+			stl_json_obj_set_str(
+			        jo, "targetSource", f->target_source);
 		if (f->inverse_name)
-			json_object_object_add(
-			        jo, "inverseName",
-			        json_object_new_string(f->inverse_name));
-		json_object_array_add(ja, jo);
+			stl_json_obj_set_str(
+			        jo, "inverseName", f->inverse_name);
+		stl_json_arr_add(ja, jo);
 	}
 	return ja;
 }
 
-static json_object *source_build_string_array(const char *input)
+static stl_json_t *source_build_string_array(const char *input)
 {
 	const char *p, *start;
-	char *field_val;
 
-	json_object *ja = json_object_new_array();
+	stl_json_t *ja = stl_json_new_arr();
 	if (!ja)
 		return NULL;
 	if (input && input[0]) {
@@ -424,13 +435,10 @@ static json_object *source_build_string_array(const char *input)
 		start = p;
 		while (*p) {
 			if (*p == '\n') {
-				field_val = strndup(start, (size_t)(p - start));
-				if (field_val) {
-					json_object_array_add(
-					        ja, json_object_new_string(
-					                    field_val));
-					free(field_val);
-				}
+				stl_json_arr_add(
+				        ja,
+				        stl_json_new_strn(
+				                start, (size_t)(p - start)));
 				p++;
 				start = p;
 			} else {
@@ -438,65 +446,74 @@ static json_object *source_build_string_array(const char *input)
 			}
 		}
 		if (p > start) {
-			field_val = strndup(start, (size_t)(p - start));
-			if (field_val) {
-				json_object_array_add(
-				        ja, json_object_new_string(field_val));
-				free(field_val);
-			}
+			stl_json_arr_add(
+			        ja,
+			        stl_json_new_strn(start, (size_t)(p - start)));
 		}
 	}
 	return ja;
 }
 
-static json_object *source_build_inverse_array(
+static stl_json_t *source_build_inverse_array(
         const hyle_source_def_t *def, const hyle_source_field_t *field,
         const char *item_id)
 {
 	if (!field->target_source || !field->inverse_name)
-		return json_object_new_array();
+		return stl_json_new_arr();
 
 	const hyle_source_def_t *target = hyle_source_find(field->target_source);
 	if (!target || !target->fields_hd)
-		return json_object_new_array();
+		return stl_json_new_arr();
 
 	uint32_t pos = corm_pos(def->fields_hd, item_id);
 	if (pos == UINT32_MAX)
-		return json_object_new_array();
+		return stl_json_new_arr();
 
 	uint32_t inv_buf[256];
 	size_t count = corm_inv_get(
 	        target->fields_hd, field->inverse_name, pos, inv_buf, 256);
 
-	json_object *ja = json_object_new_array();
+	stl_json_t *ja = stl_json_new_arr();
 	if (!ja)
-		return json_object_new_array();
+		return NULL;
 
 	for (size_t i = 0; i < count; i++) {
 		const char *key = corm_get_key(target->fields_hd, inv_buf[i]);
 		if (key) {
-			json_object_array_add(ja, json_object_new_string(key));
+			stl_json_arr_add(ja, stl_json_new_str(key));
 		}
 	}
 	return ja;
 }
 
+static axil_hyle_item_read_filter_fn g_item_read_filter = NULL;
+static void *g_item_read_filter_ud = NULL;
+
+void axil_hyle_set_item_read_filter(
+        axil_hyle_item_read_filter_fn fn, void *user_data)
+{
+	g_item_read_filter = fn;
+	g_item_read_filter_ud = user_data;
+}
+
 static int source_build_rows_json(
+        socket_t fd, const char *username,
         const hyle_source_def_t *def, const char *qs, const char *include,
-        int *out_total_rows, json_object **out_rows_ja)
+        int *out_total_rows, stl_json_t **out_rows_ja)
 {
 	unsigned result_hd;
-	json_object *ja;
+	stl_json_t *ja;
 	char inc_set[512];
 	int has_include;
 	uint32_t cur;
 	const void *key_ptr;
 	const void *val_ptr;
+	int filtered = 0;
 
 	result_hd = hyle_source_query_dataset(def->id, qs ? qs : "");
 	if (!result_hd) {
 		*out_total_rows = 0;
-		*out_rows_ja = json_object_new_array();
+		*out_rows_ja = stl_json_new_arr();
 		return *out_rows_ja ? 0 : -1;
 	}
 
@@ -505,7 +522,7 @@ static int source_build_rows_json(
 		*out_total_rows = ts ? atoi(ts) : 0;
 	}
 
-	ja = json_object_new_array();
+	ja = stl_json_new_arr();
 	if (!ja) {
 		corm_close(result_hd);
 		return -1;
@@ -520,18 +537,26 @@ static int source_build_rows_json(
 
 	while (corm_next(&key_ptr, &val_ptr, cur)) {
 		const char *item_id = (const char *)key_ptr;
-		json_object *jo;
+		stl_json_t *jo;
 		size_t i;
 
 		if (strcmp(item_id, "__total__") == 0)
 			continue;
 
-		jo = json_object_new_object();
+		if (g_item_read_filter &&
+		    !g_item_read_filter(fd, def->id, def->items_path, item_id,
+		                        username ? username : "",
+		                        g_item_read_filter_ud))
+		{
+			filtered++;
+			continue;
+		}
+
+		jo = stl_json_new_obj();
 		if (!jo)
 			continue;
 
-		json_object_object_add(
-		        jo, "id", json_object_new_string(item_id));
+		stl_json_obj_set_str(jo, "id", item_id);
 
 		for (i = 0; i < def->field_count; i++) {
 			const hyle_source_field_t *f;
@@ -554,52 +579,43 @@ static int source_build_rows_json(
 			switch (f->type) {
 			case HYLE_FIELD_STRING:
 				if (val)
-					json_object_object_add(
-					        jo, f->name,
-					        json_object_new_string(val));
+					stl_json_obj_set_str(jo, f->name, val);
 				break;
 			case HYLE_FIELD_NULLABLE_STRING:
 				if (val && val[0])
-					json_object_object_add(
-					        jo, f->name,
-					        json_object_new_string(val));
+					stl_json_obj_set_str(jo, f->name, val);
 				break;
 			case HYLE_FIELD_INT:
 				if (val)
-					json_object_object_add(
-					        jo, f->name,
-					        json_object_new_int(atoi(val)));
+					stl_json_obj_set_int(
+					        jo, f->name, atoi(val));
 				break;
 			case HYLE_FIELD_BOOL:
 				if (val)
-					json_object_object_add(
+					stl_json_obj_set_bool(
 					        jo, f->name,
-					        json_object_new_boolean(
-					                strcmp(val, "1") == 0 ||
-					                strcmp(val, "true") ==
-					                        0));
+					        strcmp(val, "1") == 0 ||
+					        strcmp(val, "true") == 0);
 				break;
 			case HYLE_FIELD_REFERENCE:
 				if (val)
-					json_object_object_add(
-					        jo, f->name,
-					        json_object_new_string(val));
+					stl_json_obj_set_str(jo, f->name, val);
 				break;
 			case HYLE_FIELD_MULTI_REFERENCE: {
-				json_object *arr;
+				stl_json_t *arr;
 				arr = source_build_string_array(val);
-				json_object_object_add(
+				stl_json_obj_set(
 				        jo, f->name,
-				        arr ? arr : json_object_new_array());
+				        arr ? arr : stl_json_new_arr());
 				break;
 			}
 			case HYLE_FIELD_INVERSE: {
-				json_object *arr;
+				stl_json_t *arr;
 				arr = source_build_inverse_array(
 				        def, f, item_id);
-				json_object_object_add(
+				stl_json_obj_set(
 				        jo, f->name,
-				        arr ? arr : json_object_new_array());
+				        arr ? arr : stl_json_new_arr());
 				break;
 			}
 			default:
@@ -607,21 +623,26 @@ static int source_build_rows_json(
 			}
 		}
 
-		json_object_array_add(ja, jo);
+		stl_json_arr_add(ja, jo);
 	}
 
 	corm_fin(cur);
+	if (filtered > 0)
+		*out_total_rows = (*out_total_rows > filtered)
+		                          ? (*out_total_rows - filtered)
+		                          : 0;
 	*out_rows_ja = ja;
 	corm_close(result_hd);
 	return 0;
 }
 
 static int source_build_json(
+        socket_t fd, const char *username,
         const hyle_source_def_t *def, const char *qs, const char *include, int page,
         int per_page, char **out_json)
 {
-	json_object *fields_ja;
-	json_object *rows_ja;
+	stl_json_t *fields_ja;
+	stl_json_t *rows_ja;
 	int total;
 	int rc;
 
@@ -629,53 +650,47 @@ static int source_build_json(
 	total = 0;
 	rows_ja = NULL;
 
-	rc = source_build_rows_json(def, qs, include, &total, &rows_ja);
+	rc = source_build_rows_json(fd, username, def, qs, include, &total, &rows_ja);
 	if (rc != 0 || !rows_ja) {
-		json_object_put(fields_ja);
+		stl_json_free(fields_ja);
 		return -1;
 	}
 
 	{
 		int total_pages;
-		json_object *pjo;
-		json_object *jo;
+		stl_json_t *pjo;
+		stl_json_t *jo;
 
 		total_pages =
 		        per_page > 0 ? (total + per_page - 1) / per_page : 1;
 
-		pjo = json_object_new_object();
-		json_object_object_add(pjo, "page", json_object_new_int(page));
-		json_object_object_add(
-		        pjo, "per_page", json_object_new_int(per_page));
-		json_object_object_add(
-		        pjo, "total", json_object_new_int(total));
-		json_object_object_add(
-		        pjo, "total_pages", json_object_new_int(total_pages));
+		pjo = stl_json_new_obj();
+		stl_json_obj_set_int(pjo, "page", page);
+		stl_json_obj_set_int(pjo, "per_page", per_page);
+		stl_json_obj_set_int(pjo, "total", total);
+		stl_json_obj_set_int(pjo, "total_pages", total_pages);
 
-		jo = json_object_new_object();
-		json_object_object_add(
-		        jo, "dataset", json_object_new_string(def->id));
-		json_object_object_add(jo, "version", json_object_new_int(0));
-		json_object_object_add(
-		        jo, "keyField", json_object_new_string(def->key_field));
-		json_object_object_add(
+		jo = stl_json_new_obj();
+		stl_json_obj_set_str(jo, "dataset", def->id);
+		stl_json_obj_set_int(jo, "version", 0);
+		stl_json_obj_set_str(jo, "keyField", def->key_field);
+		stl_json_obj_set(
 		        jo, "fields",
-		        fields_ja ? fields_ja : json_object_new_array());
-		json_object_object_add(
+		        fields_ja ? fields_ja : stl_json_new_arr());
+		stl_json_obj_set(
 		        jo, "rows",
-		        rows_ja ? rows_ja : json_object_new_array());
-		json_object_object_add(jo, "pagination", pjo);
+		        rows_ja ? rows_ja : stl_json_new_arr());
+		stl_json_obj_set(jo, "pagination", pjo);
 
-		const char *s = json_object_to_json_string(jo);
-		*out_json = strdup(s ? s : "{}");
-		json_object_put(jo);
+		*out_json = stl_json_stringify(jo);
+		stl_json_free(jo);
 	}
 
 	return *out_json ? 0 : -1;
 }
 
 static void source_resolve_ref_display(
-        json_object *jo, const hyle_source_def_t *def,
+        stl_json_t *jo, const hyle_source_def_t *def,
         const hyle_source_field_t *f, const char *item_id)
 {
 	char name_key[512];
@@ -693,8 +708,7 @@ static void source_resolve_ref_display(
 	if (hyle_source_resolve_ref_display_str(
 	            def->id, item_id, f->name, out, sizeof(out)) == 0)
 	{
-		json_object_object_add(
-		        jo, f->name, json_object_new_string(out));
+		stl_json_obj_set_str(jo, f->name, out);
 	}
 }
 
@@ -702,8 +716,8 @@ static int source_http_get_item_json(
         int fd, const char *dataset_id, const char *item_id, char **out_json)
 {
 	const hyle_source_def_t *def;
-	json_object *jo;
-	const char *str;
+	const char *user;
+	stl_json_t *jo;
 	char *copy;
 
 	if (out_json)
@@ -713,11 +727,16 @@ static int source_http_get_item_json(
 	if (!def)
 		return 404;
 
+	user = get_request_user(fd);
 	if (def->access_policy == HYLE_SOURCE_ACCESS_LOGIN) {
-		const char *user = get_request_user(fd);
 		if (!user || !user[0])
 			return 401;
 	}
+
+	if (g_item_read_filter &&
+	    !g_item_read_filter(fd, def->id, def->items_path, item_id,
+	                        user ? user : "", g_item_read_filter_ud))
+		return (user && user[0]) ? 403 : 401;
 
 	if (!corm_get(def->source_hd, item_id)) {
 		if (hyle_source_refresh_row(fd, dataset_id, item_id) != 0)
@@ -735,15 +754,8 @@ static int source_http_get_item_json(
 			source_resolve_ref_display(jo, def, f, item_id);
 	}
 
-	str = json_object_to_json_string_ext(
-	        jo, JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE);
-	if (!str) {
-		json_object_put(jo);
-		return -1;
-	}
-
-	copy = strdup(str);
-	json_object_put(jo);
+	copy = stl_json_stringify_ext(jo, STL_JSON_PLAIN);
+	stl_json_free(jo);
 	if (!copy)
 		return -1;
 
@@ -753,7 +765,7 @@ static int source_http_get_item_json(
 
 /* ── Route Handlers ──────────────────────────────────────────────── */
 
-static int source_get_handler(int fd, char *body)
+static int source_get_handler(socket_t fd, char *body)
 {
 	char dataset_id[128];
 	const hyle_source_def_t *def;
@@ -796,7 +808,7 @@ static int source_get_handler(int fd, char *body)
 	axil_query_param("include", include, sizeof(include));
 
 	json = NULL;
-	if (source_build_json(def, qs_copy, include, page, per_page, &json) !=
+	if (source_build_json(fd, username, def, qs_copy, include, page, per_page, &json) !=
 	    0)
 		return respond_json_error(fd, 500, "Failed to render dataset");
 
@@ -805,7 +817,7 @@ static int source_get_handler(int fd, char *body)
 	return r;
 }
 
-static int source_get_item_handler(int fd, char *body)
+static int source_get_item_handler(socket_t fd, char *body)
 {
 	char dataset_id[128] = { 0 };
 	char item_id[128] = { 0 };
@@ -833,7 +845,7 @@ static int source_get_item_handler(int fd, char *body)
 	return r;
 }
 
-static int source_post_handler(int fd, char *body)
+static int source_post_handler(socket_t fd, char *body)
 {
 	const hyle_source_def_t *def;
 	const char *username;
@@ -952,7 +964,7 @@ static int source_post_handler(int fd, char *body)
 	return respond_json(fd, 201, resp);
 }
 
-static int source_put_handler(int fd, char *body)
+static int source_put_handler(socket_t fd, char *body)
 {
 	const hyle_source_def_t *def;
 	const char *username;
@@ -1095,7 +1107,7 @@ static int inv_guard_cb(const hyle_source_def_t *target, void *user)
 	return 0;
 }
 
-static int source_delete_handler(int fd, char *body)
+static int source_delete_handler(socket_t fd, char *body)
 {
 	char dataset_id[128] = { 0 };
 	axil_env_get(
@@ -1196,7 +1208,7 @@ static int check_partition_owner(
 	return 1;
 }
 
-static int source_get_ordered_handler(int fd, char *body)
+static int source_get_ordered_handler(socket_t fd, char *body)
 {
 	char dataset_id[128] = { 0 };
 	char key[128] = { 0 };
@@ -1219,20 +1231,19 @@ static int source_get_ordered_handler(int fd, char *body)
 
 	size_t nfields = hyle_registry_get_field_count(dataset_id);
 
-	struct json_object *root = json_object_new_object();
-	struct json_object *items_arr = json_object_new_array();
+	stl_json_t *root = stl_json_new_obj();
+	stl_json_t *items_arr = stl_json_new_arr();
 
-	json_object_object_add(root, "total", json_object_new_int(total));
+	stl_json_obj_set_int(root, "total", total);
 
 	for (int i = 0; i < total; i++) {
 		const char *item_key =
 		        hyle_ordered_key_at(dataset_id, key, i);
 		if (!item_key)
 			continue;
-		struct json_object *row = json_object_new_object();
-		json_object_object_add(row, "_index", json_object_new_int(i));
-		json_object_object_add(
-		        row, "_key", json_object_new_string(item_key));
+		stl_json_t *row = stl_json_new_obj();
+		stl_json_obj_set_int(row, "_index", i);
+		stl_json_obj_set_str(row, "_key", item_key);
 
 		for (size_t j = 0; j < nfields; j++) {
 			const char *fname =
@@ -1240,18 +1251,15 @@ static int source_get_ordered_handler(int fd, char *body)
 			if (!fname)
 				continue;
 			const char *fval = corm_field_get(fhd, item_key, fname);
-			json_object_object_add(
-			        row, fname,
-			        json_object_new_string(fval ? fval : ""));
+			stl_json_obj_set_str(row, fname, fval ? fval : "");
 		}
-		json_object_array_add(items_arr, row);
+		stl_json_arr_add(items_arr, row);
 	}
 
-	json_object_object_add(root, "items", items_arr);
+	stl_json_obj_set(root, "items", items_arr);
 
-	const char *json_str = json_object_to_json_string(root);
-	char *resp = strdup(json_str ? json_str : "{}");
-	json_object_put(root);
+	char *resp = stl_json_stringify(root);
+	stl_json_free(root);
 
 	if (!resp)
 		return respond_json_error(fd, 500, "Out of memory");
@@ -1261,7 +1269,7 @@ static int source_get_ordered_handler(int fd, char *body)
 	return rc;
 }
 
-static int source_post_ordered_handler(int fd, char *body)
+static int source_post_ordered_handler(socket_t fd, char *body)
 {
 	char dataset_id[128] = { 0 };
 	char key[128] = { 0 };
@@ -1321,7 +1329,7 @@ static int source_post_ordered_handler(int fd, char *body)
 	return respond_json(fd, 201, resp);
 }
 
-static int source_put_ordered_handler(int fd, char *body)
+static int source_put_ordered_handler(socket_t fd, char *body)
 {
 	char dataset_id[128] = { 0 };
 	char key[128] = { 0 };
@@ -1391,7 +1399,7 @@ static int source_put_ordered_handler(int fd, char *body)
 	return respond_json(fd, 200, resp);
 }
 
-static int source_delete_ordered_handler(int fd, char *body)
+static int source_delete_ordered_handler(socket_t fd, char *body)
 {
 	(void)body;
 	char dataset_id[128] = { 0 };
@@ -1432,6 +1440,11 @@ static int source_delete_ordered_handler(int fd, char *body)
 
 void axil_hyle_install_routes(void)
 {
+	static int g_routes_installed = 0;
+	if (g_routes_installed)
+		return;
+	g_routes_installed = 1;
+
 	axil_register_handler(
 	        "GET:/api/dataset/:dataset_id", source_get_handler);
 	axil_register_handler(
@@ -1454,6 +1467,11 @@ void axil_hyle_install_routes(void)
 	axil_register_handler(
 	        "DELETE:/api/dataset/:dataset_id/:key/ordered/:n",
 	        source_delete_ordered_handler);
+}
+
+void xy_install(void)
+{
+	axil_hyle_install_routes();
 }
 
 /* ── Partition Sub-Resource Route Dispatch ───────────────────────── */
@@ -1884,24 +1902,24 @@ static int partition_action_dispatch(int fd, char *body, const char *action)
 	return axil_hyle_partition_execute(fd, body, action, spec, parent_id);
 }
 
-static int partition_add_handler(int fd, char *body)
+static int partition_add_handler(socket_t fd, char *body)
 {
-	return partition_action_dispatch(fd, body, "add");
+	return partition_action_dispatch((int)fd, body, "add");
 }
 
-static int partition_remove_handler(int fd, char *body)
+static int partition_remove_handler(socket_t fd, char *body)
 {
-	return partition_action_dispatch(fd, body, "remove");
+	return partition_action_dispatch((int)fd, body, "remove");
 }
 
-static int partition_replace_handler(int fd, char *body)
+static int partition_replace_handler(socket_t fd, char *body)
 {
-	return partition_action_dispatch(fd, body, "replace");
+	return partition_action_dispatch((int)fd, body, "replace");
 }
 
-static int partition_update_handler(int fd, char *body)
+static int partition_update_handler(socket_t fd, char *body)
 {
-	return partition_action_dispatch(fd, body, "update");
+	return partition_action_dispatch((int)fd, body, "update");
 }
 
 int axil_hyle_register_partition_routes(const axil_hyle_partition_routes_spec_t *spec)

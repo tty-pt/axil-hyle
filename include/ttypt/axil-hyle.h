@@ -20,6 +20,32 @@ extern "C" {
 void axil_hyle_install_routes(void);
 
 /**
+ * @brief Per-item read authorization filter for dataset API routes.
+ *
+ * When registered via axil_hyle_set_item_read_filter(), invoked for each item
+ * returned by \c GET /api/dataset/:dataset_id and \c GET /api/dataset/:dataset_id/:key.
+ *
+ * @param[in] fd         Client fd.
+ * @param[in] dataset_id Dataset identifier, e.g. "software.items".
+ * @param[in] items_path Filesystem base path for the dataset, or NULL.
+ * @param[in] item_id    Item key.
+ * @param[in] username   Authenticated username, or empty string if anonymous.
+ * @param[in] user_data  Opaque pointer passed at registration time.
+ * @return Non-zero to allow read access, zero to hide/deny the item.
+ */
+typedef int (*axil_hyle_item_read_filter_fn)(
+	int fd, const char *dataset_id, const char *items_path,
+	const char *item_id, const char *username, void *user_data);
+
+/**
+ * @brief Register (or clear with NULL) the per-item read filter callback.
+ * @param[in] fn        Filter callback, or NULL to disable filtering.
+ * @param[in] user_data Opaque user pointer forwarded to @p fn.
+ */
+void axil_hyle_set_item_read_filter(
+	axil_hyle_item_read_filter_fn fn, void *user_data);
+
+/**
  * @brief Context describing one requested partition change.
  */
 typedef struct {
